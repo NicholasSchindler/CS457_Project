@@ -50,6 +50,8 @@ typedef enum {
 typedef struct {
     int            fd;
     client_state_t state;
+    const char    *host;         /* for the reconnect hint */
+    int            port;
     char           alias[MAX_ALIAS_LEN + 1];
     char           opponent[MAX_ALIAS_LEN + 1];
     char           role[4];      /* "P1" or "P2" */
@@ -259,6 +261,53 @@ static void on_round_result(client_t *cl, const char *msg)
 }
 
 /*
+ * STATE_RESUME: the server re-bound a dropped player to the match. The
+ * returning player rebuilds its view from it; the opponent just resumes.
+ */
+static void on_state_resume(client_t *cl, const char *msg)
+{
+    char status[32] = "CONNECTED";
+    char mine[16] = "";
+    long round = cl->round;
+    int  returning = (cl->state == CL_LOBBY);
+
+    json_get_string(msg, "player_role", cl->role, sizeof(cl->role));
+    json_get_string(msg, "opponent_alias", cl->opponent, sizeof(cl->opponent));
+    json_get_string(msg, "opponent_status", status, sizeof(status));
+    if (json_get_long(msg, "round", &round)) {
+        cl->round = (int)round;
+    }
+    if (json_type_of(msg, "your_selection") == JT_STRING) {
+        json_get_string(msg, "your_selection", mine, sizeof(mine));
+    }
+    read_score(cl, msg);
+
+    printf("\n******************************************************\n");
+    if (returning) {
+        printf("  SESSION RESUMED!  You are %s.  Opponent: %s\n", cl->role,
+               cl->opponent);
+    } else {
+        printf("  %s reconnected. The match resumes.\n", cl->opponent);
+    }
+    printf("  Round %d | Wins %ld | Losses %ld | Draws %ld\n", cl->round,
+           cl->wins, cl->losses, cl->draws);
+    printf("******************************************************\n");
+    if (strcmp(status, "CONNECTED") != 0) {
+        printf("[NOTICE] %s is also temporarily disconnected; the round "
+               "will finish when they return.\n", cl->opponent);
+    }
+
+    if (mine[0] != '\0') {
+        printf("You already locked in %s this round. Waiting for %s...\n",
+               mine, cl->opponent);
+        cl->state = CL_WAITING;
+    } else {
+        cl->state = CL_CHOOSING;
+        print_prompt(cl);
+    }
+}
+
+/*
  * Dispatch one message from the server. Returns 0 to keep going, 1 when
  * the game is over (normal exit), or -1 on a fatal protocol problem.
  */
@@ -303,7 +352,20 @@ static int handle_server_message(client_t *cl, const char *msg)
             cl->state = CL_WAITING;
         } else if (strcmp(status, "ROUND_RESULT") == 0) {
             on_round_result(cl, msg);
+        } else if (strcmp(status, "OPPONENT_DISCONNECTED") == 0) {
+            long grace = RECONNECT_GRACE_S;
+
+            json_get_long(msg, "grace_seconds", &grace);
+            read_score(cl, msg);
+            printf("\n[NOTICE] %s disconnected. Waiting up to %ld s for them "
+                   "to reconnect...\n", cl->opponent, grace);
+            if (cl->state == CL_CHOOSING) {
+                printf("You can still lock in your move.\nYour choice: ");
+            }
         }
+
+    } else if (strcmp(type, "STATE_RESUME") == 0) {
+        on_state_resume(cl, msg);
 
     } else if (strcmp(type, "ERROR") == 0) {
         char code[32] = "?";
@@ -535,6 +597,13 @@ static int run(client_t *cl)
                 printf("\n[ERROR] Connection to the server was lost%s%s.\n",
                        rc == LR_ERROR ? ": " : "",
                        rc == LR_ERROR ? strerror(errno) : "");
+                if (cl->state == CL_CHOOSING || cl->state == CL_WAITING) {
+                    /* The server holds our seat for RECONNECT_GRACE_S. */
+                    printf("If the server is still up, it holds your match "
+                           "for %d s. To resume, run:\n"
+                           "  ./client -i %s -p %d -n %s\n",
+                           RECONNECT_GRACE_S, cl->host, cl->port, cl->alias);
+                }
                 return 1;
             }
             for (;;) {
@@ -647,6 +716,8 @@ int main(int argc, char *argv[])
     }
 
     signal(SIGPIPE, SIG_IGN);
+    cl.host = host;
+    cl.port = port;
 
     /* ---- DNS resolution (exits cleanly with status 1 on failure) ---- */
     addr = resolve_server(host, port);

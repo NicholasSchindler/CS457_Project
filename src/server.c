@@ -37,6 +37,23 @@
  *        -> WAITING_FOR_MOVES <-> ERROR
  *        -> SCORING -> NEW_ROUND -> WAITING_FOR_MOVES ...
  *        -> GAME_OVER -> CLEANUP -> WAITING_FOR_PLAYERS
+ *
+ * Stateful disconnect & reconnect recovery (Sprint 5):
+ *
+ *   If a seated player's socket drops mid-game WITHOUT a DISCONNECT message
+ *   (EOF, RST/EPIPE, idle timeout), the seat is marked
+ *   TEMPORARILY_DISCONNECTED instead of being vacated. The board (move
+ *   slots), scores and round counter are kept, the opponent is sent a
+ *   STATE_UPDATE "OPPONENT_DISCONNECTED", and a RECONNECT_GRACE_S timer
+ *   starts. Scoring is paused while any seat is temporarily disconnected,
+ *   so no result is ever broadcast to a player who cannot receive it.
+ *
+ *   A new connection whose CONNECT alias matches a temporarily
+ *   disconnected seat is re-bound to that seat, and both players receive
+ *   STATE_RESUME (role, round, score, whether each side has moved). If the
+ *   timer expires first, the seat is treated as having left and the
+ *   opponent wins by FORFEIT. A deliberate DISCONNECT still forfeits
+ *   immediately.
  */
 #include "common.h"
 
@@ -88,6 +105,8 @@ typedef struct {
 typedef struct {
     conn_t     *conn;     /* NULL when the seat is empty or player left */
     int         left;     /* 1 once the seated player disconnected      */
+    int         temp_disc;      /* 1 = TEMPORARILY_DISCONNECTED (grace) */
+    time_t      grace_deadline; /* monotonic seconds; valid if temp_disc */
     char        alias[MAX_ALIAS_LEN + 1];
     selection_t move;     /* shared move variable; SEL_NONE = not yet   */
     selection_t last;     /* move copied out by the game thread         */
@@ -188,6 +207,84 @@ static int seat_of(const conn_t *c)
         }
     }
     return -1;
+}
+
+/* Seconds on the monotonic clock (immune to wall-clock changes). */
+static time_t mono_now(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+static int any_temp_disconnected(void)
+{
+    return g_game.seat[0].temp_disc || g_game.seat[1].temp_disc;
+}
+
+/*
+ * Mark seat i TEMPORARILY_DISCONNECTED: keep its moves and score, start
+ * the grace timer and tell the opponent. Called with g_game.lock held.
+ */
+static void mark_temp_disconnected(int i, const char *peer)
+{
+    seat_t *me = &g_game.seat[i];
+    seat_t *op = &g_game.seat[1 - i];
+
+    me->conn = NULL;
+    me->temp_disc = 1;
+    me->grace_deadline = mono_now() + RECONNECT_GRACE_S;
+    log_msg("GAME", "P%d '%s' (%s) is TEMPORARILY_DISCONNECTED; holding "
+            "game state for %ds", i + 1, me->alias, peer, RECONNECT_GRACE_S);
+
+    if (op->conn != NULL) {
+        char alias[MAX_ALIAS_LEN * 6 + 1];
+        char score[96];
+        char mine[16] = "null";
+
+        json_escape(me->alias, alias, sizeof(alias));
+        score_json(1 - i, score, sizeof(score));
+        if (op->move != SEL_NONE) {
+            snprintf(mine, sizeof(mine), "\"%s\"", SELECTION_NAMES[op->move]);
+        }
+        SEND(op->conn,
+             "{\"msg_type\":\"STATE_UPDATE\",\"status\":\"OPPONENT_DISCONNECTED\","
+             "\"your_selection\":%s,\"opponent_selection\":null,"
+             "\"round_winner\":null,\"score\":%s,\"grace_seconds\":%d,"
+             "\"message\":\"Player %s disconnected. Waiting for reconnect...\","
+             "\"timestamp\":%ld}",
+             mine, score, RECONNECT_GRACE_S, alias, (long)time(NULL));
+    }
+    pthread_cond_signal(&g_game.changed);
+}
+
+/* Send the personalized STATE_RESUME snapshot to seat i. Lock held. */
+static void send_resume(int i)
+{
+    seat_t *me = &g_game.seat[i];
+    seat_t *op = &g_game.seat[1 - i];
+    char    alias[MAX_ALIAS_LEN * 6 + 1];
+    char    score[96];
+    char    mine[16] = "null";
+
+    if (me->conn == NULL) {
+        return;
+    }
+    json_escape(op->alias, alias, sizeof(alias));
+    score_json(i, score, sizeof(score));
+    if (me->move != SEL_NONE) {
+        snprintf(mine, sizeof(mine), "\"%s\"", SELECTION_NAMES[me->move]);
+    }
+    SEND(me->conn,
+         "{\"msg_type\":\"STATE_RESUME\",\"player_role\":\"P%d\","
+         "\"opponent_alias\":\"%s\",\"round\":%d,\"your_selection\":%s,"
+         "\"opponent_moved\":%s,\"opponent_status\":\"%s\",\"score\":%s,"
+         "\"timestamp\":%ld}",
+         i + 1, alias, g_game.round, mine,
+         op->move != SEL_NONE ? "true" : "false",
+         op->temp_disc ? "TEMPORARILY_DISCONNECTED" : "CONNECTED",
+         score, (long)time(NULL));
 }
 
 static void reset_seat(seat_t *s)
@@ -314,6 +411,17 @@ static int fsm_step(void)
         return 1;
 
     case ST_WAITING_FOR_MOVES:
+        /* Reconnect grace period expired: the seat is now really gone. */
+        for (int i = 0; i < 2; i++) {
+            seat_t *s = &g_game.seat[i];
+
+            if (s->temp_disc && mono_now() >= s->grace_deadline) {
+                log_msg("GAME", "P%d '%s' did not reconnect within %ds",
+                        i + 1, s->alias, RECONNECT_GRACE_S);
+                s->temp_disc = 0;
+                s->left = 1;
+            }
+        }
         if (p1->left || p2->left) {
             /* Either player disconnected mid-game: the other one wins. */
             g_game.winner = p1->left ? 1 : 0;
@@ -322,6 +430,9 @@ static int fsm_step(void)
                     g_game.seat[1 - g_game.winner].alias);
             set_state(ST_GAME_OVER);
             return 1;
+        }
+        if (any_temp_disconnected()) {
+            return 0;   /* paused: hold state until reconnect or timeout */
         }
         if (p1->move == SEL_NONE || p2->move == SEL_NONE) {
             return 0;
@@ -419,10 +530,27 @@ static void *game_thread(void *arg)
     (void)arg;
     pthread_mutex_lock(&g_game.lock);
     for (;;) {
+        time_t deadline = 0;
+
         while (fsm_step()) {
             /* keep stepping until the FSM needs a client event */
         }
-        pthread_cond_wait(&g_game.changed, &g_game.lock);
+
+        /* Wake at the earliest reconnect deadline, if a seat is in grace. */
+        for (int i = 0; i < 2; i++) {
+            seat_t *s = &g_game.seat[i];
+
+            if (s->temp_disc && (deadline == 0 || s->grace_deadline < deadline)) {
+                deadline = s->grace_deadline;
+            }
+        }
+        if (deadline != 0) {
+            struct timespec ts = { .tv_sec = deadline, .tv_nsec = 0 };
+
+            pthread_cond_timedwait(&g_game.changed, &g_game.lock, &ts);
+        } else {
+            pthread_cond_wait(&g_game.changed, &g_game.lock);
+        }
     }
     return NULL;   /* not reached */
 }
@@ -442,6 +570,24 @@ static int handle_connect(conn_t *c, const char *alias)
     if (seat_of(c) >= 0) {
         send_error(c, "NOT_IN_GAME", "You have already joined the game");
         return 0;
+    }
+    /* Reconnect handshake: alias matches a seat held in its grace period. */
+    if (g_game.state == ST_WAITING_FOR_MOVES) {
+        for (int i = 0; i < 2; i++) {
+            seat_t *s = &g_game.seat[i];
+
+            if (s->temp_disc && strcmp(s->alias, alias) == 0) {
+                s->conn = c;
+                s->temp_disc = 0;
+                log_msg("GAME", "P%d '%s' reconnected from %s; re-bound to "
+                        "the active session (round %d)", i + 1, s->alias,
+                        c->peer, g_game.round);
+                send_resume(i);
+                send_resume(1 - i);
+                pthread_cond_signal(&g_game.changed);
+                return 0;
+            }
+        }
     }
     if (g_game.state != ST_WAITING_FOR_PLAYERS &&
         g_game.state != ST_P1_CONNECTED) {
@@ -601,8 +747,10 @@ static int timeout_should_drop(conn_t *c)
     if (me < 0) {
         drop = 1;
     } else {
+        /* Not while the match is paused for the opponent's reconnect. */
         drop = g_game.state == ST_WAITING_FOR_MOVES &&
-               g_game.seat[me].move == SEL_NONE;
+               g_game.seat[me].move == SEL_NONE &&
+               !g_game.seat[1 - me].temp_disc;
     }
     pthread_mutex_unlock(&g_game.lock);
     return drop;
@@ -614,6 +762,7 @@ static void *client_thread(void *arg)
     line_reader_t lr;
     char          line[MAX_MSG_LEN + 1];
     int           running = 1;
+    int           deliberate = 0;   /* 1 = DISCONNECT (or refused join) */
 
     line_reader_init(&lr, c->fd);
 
@@ -655,18 +804,25 @@ static void *client_thread(void *arg)
                 continue;   /* ignore blank keep-alive lines */
             }
             if (process_line(c, line) < 0) {
+                deliberate = 1;
                 running = 0;
                 break;
             }
         }
     }
 
-    /* Raise CLIENT_DISCONNECTED: vacate our seat and wake the FSM. */
+    /*
+     * Raise CLIENT_DISCONNECTED. An abrupt drop mid-game (EOF, RST, idle
+     * timeout) holds the seat for a reconnect; a deliberate DISCONNECT, or
+     * any drop in the lobby, vacates the seat and wakes the FSM.
+     */
     pthread_mutex_lock(&g_game.lock);
     {
         int me = seat_of(c);
 
-        if (me >= 0) {
+        if (me >= 0 && !deliberate && g_game.state == ST_WAITING_FOR_MOVES) {
+            mark_temp_disconnected(me, c->peer);
+        } else if (me >= 0) {
             g_game.seat[me].conn = NULL;
             g_game.seat[me].left = 1;
             pthread_cond_signal(&g_game.changed);
@@ -781,6 +937,17 @@ int main(int argc, char *argv[])
 
     /* Belt and braces: never die from SIGPIPE on a dead client socket. */
     signal(SIGPIPE, SIG_IGN);
+
+    /* The grace timer uses timed waits on the monotonic clock. */
+    {
+        pthread_condattr_t ca;
+
+        pthread_condattr_init(&ca);
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+        pthread_cond_destroy(&g_game.changed);
+        pthread_cond_init(&g_game.changed, &ca);
+        pthread_condattr_destroy(&ca);
+    }
 
     listen_fd = open_listener(port);
     log_msg("NET", "Listening on 0.0.0.0:%d (TCP)", port);
