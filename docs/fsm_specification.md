@@ -12,7 +12,11 @@ flowchart TB
     n7 --> n9["GAME_START"]
     n9 --> n10["Send GAME_START"]
     n10 --> n11["WAITING_FOR_MOVES"]
-    n11 --> n12["Either player disconnects"] & n17["Player sends bad message"] & n20["Both players send move message"]
+    n11 --> n12["Either player sends DISCONNECT"] & n17["Player sends bad message"] & n20["Both players send move message"] & n26["Player connection drops (FIN/RST/timeout)"]
+    n26 --> n27["Mark TEMPORARILY_DISCONNECTED, hold state, start 60 s grace timer, notify opponent"]
+    n27 --> n28["Same alias reconnects: re-bind socket, send STATE_RESUME"] & n29["Grace timer expires"]
+    n28 --> n11
+    n29 --> n13
     n12 --> n13["GAME_OVER"]
     n13 --> n14["Server sends GAME_OVER message"]
     n14 --> n15["CLEANUP"]
@@ -30,7 +34,7 @@ flowchart TB
 
     class n1 Start
     class n2,n4,n6,n9,n11,n13,n15,n18,n21,n23 Sky
-    class n3,n5,n7,n8,n10,n12,n14,n16,n17,n19,n20,n22,n24,n25 Ash
+    class n3,n5,n7,n8,n10,n12,n14,n16,n17,n19,n20,n22,n24,n25,n26,n27,n28,n29 Ash
 
     classDef Start fill:#000000, stroke:#000000
     classDef Sky stroke-width:1px, stroke-dasharray:none, stroke:#374D7C, fill:#E2EBFF, color:#374D7C
