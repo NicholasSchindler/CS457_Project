@@ -32,6 +32,7 @@
 #define MAX_ALIAS_LEN   32     /* longest accepted player alias (bytes)   */
 #define WINS_TO_WIN     3      /* round wins needed to win the match      */
 #define IDLE_TIMEOUT_S  60     /* idle receive timeout (protocol spec)    */
+#define RECONNECT_GRACE_S 60   /* seat is held this long after a drop     */
 #define PORT_MIN        1024
 #define PORT_MAX        65535
 

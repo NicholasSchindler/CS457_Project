@@ -39,6 +39,14 @@ Run two clients to play. On your turn, enter `1`-`5`, a name (`rock`, `SPOCK`, .
 (`r p s l k`). Enter `q` or press Ctrl+C to quit. Quitting sends `DISCONNECT`, and the
 opponent wins by forfeit.
 
+If a client drops without quitting (terminal window closed, process killed, network outage), the
+server holds the match for 60 s. Re-run the client with the **same alias** to pick up where you
+left off:
+
+```sh
+./client -i server.schindler.edu -p 8080 -n Lenny
+```
+
 ### CLI validation
 
 * `-p` must be an integer from 1024 to 65535. Otherwise the program prints an error and the usage, and exits with status 1.
@@ -68,7 +76,8 @@ the same way.
   equals one message. Lines over 1024 bytes are rejected as `MALFORMED`, and bytes left without a
   newline at EOF are discarded.
 * **Messages:** `CONNECT`, `LOBBY_WAIT`, `GAME_START`, `MOVE`, `STATE_UPDATE`
-  (`WAITING_FOR_OPPONENT` / `ROUND_RESULT`), `ERROR`, `DISCONNECT`, `GAME_OVER`, exactly as in
+  (`WAITING_FOR_OPPONENT` / `ROUND_RESULT` / `OPPONENT_DISCONNECTED`), `STATE_RESUME`, `ERROR`,
+  `DISCONNECT`, `GAME_OVER`, exactly as in
   `docs/protocol_blueprint.md`. Server messages are personalized (`YOU`/`OPPONENT`, score relative
   to the recipient).
 * **Validation order** on the server: UTF-8, then JSON object, then a client-to-server `msg_type`,
@@ -89,8 +98,22 @@ the same way.
   transition, so client threads only ever see stable states. Only a connection's own thread closes
   its socket. Cleanup uses `shutdown()` to wake that thread, so a reused descriptor is never touched.
 * **Disconnects:** EOF (FIN), `DISCONNECT`, RST/errors and the 60 s idle timeout all raise one internal
-  `CLIENT_DISCONNECTED` event. The idle timeout only applies to a player who owes a move. In the
-  lobby, the server returns to waiting. Mid-game, the remaining player gets `GAME_OVER` / `FORFEIT`.
+  `CLIENT_DISCONNECTED` event. The idle timeout only applies to a player who owes a move (and not
+  while the match is paused for the opponent). In the lobby, the server returns to waiting.
+  Mid-game, a deliberate `DISCONNECT` gives the remaining player `GAME_OVER` / `FORFEIT` at once.
+
+### Stateful disconnect & reconnect recovery (Sprint 5)
+
+* **State preservation:** an abrupt mid-game drop (EOF without `DISCONNECT`, RST/`EPIPE`, idle
+  timeout) marks the seat `TEMPORARILY_DISCONNECTED`. The move slots, scores and round counter are
+  kept, the opponent gets `STATE_UPDATE` / `OPPONENT_DISCONNECTED`, and a 60 s grace timer starts.
+  Scoring is paused until the player returns; the opponent can still lock in a move.
+* **Reconnection handshake:** a `CONNECT` whose alias matches the held seat is re-bound to it. Both
+  clients receive `STATE_RESUME` (role, round, score, who has already moved).
+* **Resumption:** the match continues from the same round and score. If the grace timer expires
+  first, the opponent wins by `FORFEIT`.
+* The game thread waits on its condition variable with `pthread_cond_timedwait()` on
+  `CLOCK_MONOTONIC`, so it wakes exactly when a grace period ends.
 * A third client that connects while a match is in progress gets `ERROR NOT_IN_GAME` and is closed.
   After `CLEANUP` the server returns to `WAITING_FOR_PLAYERS` for the next match.
 
@@ -101,7 +124,9 @@ INIT -> WAITING_FOR_PLAYERS -> P1_CONNECTED -> GAME_START -> WAITING_FOR_MOVES
 WAITING_FOR_MOVES -> ERROR -> WAITING_FOR_MOVES            (bad message)
 WAITING_FOR_MOVES -> SCORING -> NEW_ROUND -> WAITING_FOR_MOVES
 SCORING -> GAME_OVER -> CLEANUP -> WAITING_FOR_PLAYERS     (3 wins)
-WAITING_FOR_MOVES -> GAME_OVER                             (disconnect = forfeit)
+WAITING_FOR_MOVES -> GAME_OVER                             (DISCONNECT = forfeit)
+WAITING_FOR_MOVES (paused) -> WAITING_FOR_MOVES            (drop, then reconnect within 60 s)
+WAITING_FOR_MOVES (paused) -> GAME_OVER                    (grace expired = forfeit)
 P1_CONNECTED -> WAITING_FOR_PLAYERS                        (P1 leaves lobby)
 ```
 
